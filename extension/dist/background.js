@@ -620,6 +620,426 @@ async function refreshMappings() {
   }
 }
 
+const CLOUD_CONFIG_KEY = "opencli_cloud_config_v1";
+const CLOUD_OUTBOX_KEY = "opencli_cloud_outbox_v1";
+const CLOUD_COMPLETED_TASKS_KEY = "opencli_cloud_completed_tasks_v1";
+const COMPLETED_TASK_LIMIT = 200;
+async function getLocal(key, fallback) {
+  const local = chrome.storage?.local;
+  if (!local) return fallback;
+  const raw = await local.get(key);
+  return raw[key] ?? fallback;
+}
+async function loadCloudConfig() {
+  return getLocal(CLOUD_CONFIG_KEY, null);
+}
+async function saveCloudConfig(config) {
+  await chrome.storage.local.set({ [CLOUD_CONFIG_KEY]: config });
+}
+async function clearCloudConfig() {
+  await chrome.storage.local.remove?.(CLOUD_CONFIG_KEY);
+  if (!chrome.storage.local.remove) await chrome.storage.local.set({ [CLOUD_CONFIG_KEY]: null });
+}
+async function loadOutbox() {
+  return getLocal(CLOUD_OUTBOX_KEY, []);
+}
+async function upsertOutboxEntry(entry) {
+  const entries = await loadOutbox();
+  const next = entries.filter((item) => item.taskId !== entry.taskId);
+  next.push(entry);
+  await chrome.storage.local.set({ [CLOUD_OUTBOX_KEY]: next });
+}
+async function removeOutboxEntry(taskId) {
+  const entries = await loadOutbox();
+  await chrome.storage.local.set({
+    [CLOUD_OUTBOX_KEY]: entries.filter((item) => item.taskId !== taskId)
+  });
+}
+async function markTaskCompleted(taskId, payload) {
+  const completed = await getCompletedTasks();
+  const next = completed.filter((item) => item.taskId !== taskId);
+  next.unshift({ taskId, completedAt: Date.now(), payload });
+  await chrome.storage.local.set({
+    [CLOUD_COMPLETED_TASKS_KEY]: next.slice(0, COMPLETED_TASK_LIMIT)
+  });
+}
+async function getCompletedTask(taskId) {
+  return (await getCompletedTasks()).find((item) => item.taskId === taskId) ?? null;
+}
+async function getCompletedTasks() {
+  return getLocal(CLOUD_COMPLETED_TASKS_KEY, []);
+}
+
+const CLOUD_RECONNECT_BASE_DELAY = 2e3;
+const CLOUD_RECONNECT_MAX_DELAY = 3e4;
+const CLOUD_HEARTBEAT_INTERVAL = 25e3;
+const DEFAULT_COMMAND_TIMEOUT_MS = 12e4;
+class CloudConnector {
+  constructor(options) {
+    this.options = options;
+    this.log = options.log ?? console;
+  }
+  ws = null;
+  reconnectTimer = null;
+  heartbeatTimer = null;
+  reconnectAttempts = 0;
+  config = null;
+  state = "disabled";
+  lastConnectedAt;
+  lastError;
+  pendingResults = 0;
+  inFlight = /* @__PURE__ */ new Set();
+  log;
+  async start() {
+    this.config = await loadCloudConfig();
+    await this.refreshPendingCount();
+    if (!this.config) {
+      this.setState("disabled");
+      return;
+    }
+    this.connect();
+  }
+  stop() {
+    this.clearReconnectTimer();
+    this.clearHeartbeatTimer();
+    const current = this.ws;
+    this.ws = null;
+    if (current && current.readyState !== WebSocket.CLOSED) current.close();
+    this.setState(this.config ? "disconnected" : "disabled");
+  }
+  async disconnectAndClear() {
+    this.stop();
+    this.config = null;
+    await clearCloudConfig();
+    this.setState("disabled");
+  }
+  async configure(config) {
+    await saveCloudConfig(config);
+    this.config = config;
+    this.stop();
+    this.connect();
+  }
+  getStatus() {
+    return {
+      enabled: !!this.config,
+      state: this.state,
+      deviceId: this.config?.deviceId,
+      deviceName: this.config?.deviceName,
+      userLabel: this.config?.userLabel,
+      cloudUrl: this.config?.cloudUrl,
+      lastConnectedAt: this.lastConnectedAt,
+      lastError: this.lastError,
+      pendingResults: this.pendingResults,
+      inFlightTasks: this.inFlight.size
+    };
+  }
+  reconnectNow() {
+    this.clearReconnectTimer();
+    this.stop();
+    if (this.config) this.connect();
+  }
+  connect() {
+    if (!this.config) {
+      this.setState("disabled");
+      return;
+    }
+    if (this.isSocketActive()) return;
+    this.setState(this.reconnectAttempts > 0 ? "reconnecting" : "connecting");
+    let socket;
+    try {
+      socket = new WebSocket(this.buildWsUrl(this.config));
+    } catch (err) {
+      this.recordConnectionFailure(err);
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = socket;
+    socket.onopen = () => {
+      if (this.ws !== socket) return;
+      this.reconnectAttempts = 0;
+      this.lastConnectedAt = Date.now();
+      this.lastError = void 0;
+      this.setState("connected");
+      this.sendHello(socket);
+      this.startHeartbeat(socket);
+      void this.flushOutbox();
+    };
+    socket.onmessage = (event) => {
+      if (this.ws !== socket) return;
+      void this.handleMessage(String(event.data));
+    };
+    socket.onclose = () => {
+      if (this.ws !== socket) return;
+      this.ws = null;
+      this.clearHeartbeatTimer();
+      this.setState(this.config ? "disconnected" : "disabled");
+      this.scheduleReconnect();
+    };
+    socket.onerror = () => {
+      this.lastError = "Cloud WebSocket error";
+      socket.close();
+    };
+  }
+  isSocketActive(socket = this.ws) {
+    return socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING;
+  }
+  buildWsUrl(config) {
+    const url = new URL(config.wsUrl);
+    if (!url.searchParams.has("device_id")) url.searchParams.set("device_id", config.deviceId);
+    if (!url.searchParams.has("token")) url.searchParams.set("token", config.deviceToken);
+    return url.toString();
+  }
+  sendHello(socket) {
+    if (!this.config) return;
+    void this.options.contextId().then((contextId) => {
+      this.safeSend(socket, {
+        type: "hello",
+        device_id: this.config?.deviceId,
+        context_id: contextId,
+        extension_version: this.options.extensionVersion(),
+        protocol_version: "opencli-cloud-v1"
+      });
+    });
+  }
+  startHeartbeat(socket) {
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+      this.safeSend(socket, { type: "ping", ts: Date.now() });
+    }, CLOUD_HEARTBEAT_INTERVAL);
+  }
+  async handleMessage(raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      this.log.warn("[opencli-cloud] Ignoring malformed cloud message");
+      return;
+    }
+    if (msg.type === "result_ack") {
+      if (msg.task_id) {
+        await removeOutboxEntry(msg.task_id);
+        await this.refreshPendingCount();
+      }
+      return;
+    }
+    if (msg.type === "pong") return;
+    if (msg.type === "reconnect") {
+      this.reconnectNow();
+      return;
+    }
+    if (msg.type === "command") {
+      await this.handleCommandMessage(msg);
+    }
+  }
+  async handleCommandMessage(msg) {
+    if (!isCloudCommandMessage(msg)) {
+      this.sendCloudError("unknown", void 0, "invalid_command_message", "Invalid cloud command message");
+      return;
+    }
+    await this.safeSendCurrent({ type: "ack", task_id: msg.task_id, trace_id: msg.trace_id, status: "received" });
+    const existing = (await loadOutbox()).find((entry) => entry.taskId === msg.task_id);
+    if (existing) {
+      await this.sendOutboxEntry(existing);
+      return;
+    }
+    if (this.inFlight.has(msg.task_id)) {
+      await this.safeSendCurrent({ type: "ack", task_id: msg.task_id, trace_id: msg.trace_id, status: "running" });
+      return;
+    }
+    const completed = await getCompletedTask(msg.task_id);
+    if (completed?.payload) {
+      await this.safeSendCurrent(completed.payload);
+      return;
+    }
+    if (completed) {
+      await this.safeSendCurrent({ type: "ack", task_id: msg.task_id, trace_id: msg.trace_id, status: "completed" });
+      return;
+    }
+    this.inFlight.add(msg.task_id);
+    await this.safeSendCurrent({ type: "ack", task_id: msg.task_id, trace_id: msg.trace_id, status: "running" });
+    const startedAt = Date.now();
+    try {
+      const result = await withTimeout(
+        this.options.runCommand(msg.command),
+        normalizeTimeoutMs(msg.timeout_ms)
+      );
+      const payload = {
+        type: "result",
+        task_id: msg.task_id,
+        trace_id: msg.trace_id,
+        ok: result.ok,
+        result,
+        finished_at: Date.now()
+      };
+      await this.persistAndSendResult(msg.task_id, msg.trace_id, payload);
+      await markTaskCompleted(msg.task_id, payload);
+      this.log.log(`[opencli-cloud] Command ${msg.command.id} completed in ${Date.now() - startedAt}ms`);
+    } catch (err) {
+      const payload = {
+        type: "result",
+        task_id: msg.task_id,
+        trace_id: msg.trace_id,
+        ok: false,
+        error_code: err instanceof TimeoutError ? "command_timeout" : "command_failed",
+        error: err instanceof Error ? err.message : String(err),
+        finished_at: Date.now()
+      };
+      await this.persistAndSendResult(msg.task_id, msg.trace_id, payload);
+      await markTaskCompleted(msg.task_id, payload);
+    } finally {
+      this.inFlight.delete(msg.task_id);
+    }
+  }
+  async persistAndSendResult(taskId, traceId, payload) {
+    await upsertOutboxEntry({
+      taskId,
+      traceId,
+      payload,
+      createdAt: Date.now(),
+      attempts: 0
+    });
+    await this.refreshPendingCount();
+    await this.sendOutboxEntry({ taskId, traceId, payload, createdAt: Date.now(), attempts: 0 });
+  }
+  async flushOutbox() {
+    for (const entry of await loadOutbox()) {
+      await this.sendOutboxEntry(entry);
+    }
+    await this.refreshPendingCount();
+  }
+  async sendOutboxEntry(entry) {
+    const next = { ...entry, attempts: entry.attempts + 1 };
+    await upsertOutboxEntry(next);
+    await this.refreshPendingCount();
+    await this.safeSendCurrent(next.payload);
+  }
+  sendCloudError(taskId, traceId, errorCode, error) {
+    void this.safeSendCurrent({
+      type: "result",
+      task_id: taskId,
+      trace_id: traceId,
+      ok: false,
+      error_code: errorCode,
+      error,
+      finished_at: Date.now()
+    });
+  }
+  async safeSendCurrent(payload) {
+    return this.safeSend(this.ws, payload);
+  }
+  safeSend(socket, payload) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    try {
+      socket.send(JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  }
+  scheduleReconnect() {
+    if (!this.config || this.reconnectTimer) return;
+    this.reconnectAttempts += 1;
+    const delay = Math.min(
+      CLOUD_RECONNECT_BASE_DELAY * Math.pow(2, this.reconnectAttempts - 1),
+      CLOUD_RECONNECT_MAX_DELAY
+    );
+    this.setState("reconnecting");
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+  clearReconnectTimer() {
+    if (!this.reconnectTimer) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+  clearHeartbeatTimer() {
+    if (!this.heartbeatTimer) return;
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+  recordConnectionFailure(err) {
+    this.lastError = err instanceof Error ? err.message : String(err);
+    this.setState("disconnected");
+  }
+  setState(state) {
+    this.state = state;
+  }
+  async refreshPendingCount() {
+    this.pendingResults = (await loadOutbox()).length;
+  }
+}
+async function pairCloudDevice(input) {
+  const cloudUrl = normalizeCloudUrl(input.cloudUrl);
+  const res = await fetch(`${cloudUrl}/api/browser-devices/pair`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      pairing_code: input.pairingCode.trim(),
+      context_id: input.contextId,
+      extension_version: input.extensionVersion
+    })
+  });
+  if (!res.ok) {
+    throw new Error(`Pairing failed (${res.status})`);
+  }
+  const body = await res.json();
+  const deviceId = getString(body.device_id ?? body.deviceId);
+  const deviceToken = getString(body.device_token ?? body.deviceToken);
+  const wsUrl = getString(body.ws_url ?? body.wsUrl);
+  if (!deviceId || !deviceToken || !wsUrl) {
+    throw new Error("Pairing response missing device credentials");
+  }
+  return {
+    cloudUrl,
+    wsUrl,
+    deviceId,
+    deviceToken,
+    deviceName: getString(body.device_name ?? body.deviceName) ?? void 0,
+    userLabel: getString(body.user_label ?? body.userLabel) ?? void 0
+  };
+}
+function normalizeCloudUrl(value) {
+  const trimmed = value.trim().replace(/\/+$/, "");
+  if (!trimmed) throw new Error("Cloud URL is required");
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Cloud URL must use http or https");
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+function getString(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+function isCloudCommandMessage(msg) {
+  return msg.type === "command" && typeof msg.task_id === "string" && !!msg.task_id.trim() && typeof msg.command === "object" && msg.command !== null && typeof msg.command.id === "string" && typeof msg.command.action === "string";
+}
+function normalizeTimeoutMs(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : DEFAULT_COMMAND_TIMEOUT_MS;
+}
+class TimeoutError extends Error {
+  constructor(timeoutMs) {
+    super(`Command timeout after ${timeoutMs}ms`);
+    this.name = "TimeoutError";
+  }
+}
+async function withTimeout(promise, timeoutMs) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new TimeoutError(timeoutMs)), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 let ws = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
@@ -627,6 +1047,17 @@ const CONTEXT_ID_KEY = "opencli_context_id_v1";
 let currentContextId = "default";
 let contextIdPromise = null;
 let connectInFlight = null;
+let cloudConnector = null;
+function getCloudConnector() {
+  if (!cloudConnector) {
+    cloudConnector = new CloudConnector({
+      contextId: getCurrentContextId,
+      extensionVersion: () => chrome.runtime.getManifest().version,
+      runCommand: handleCommand
+    });
+  }
+  return cloudConnector;
+}
 async function getCurrentContextId() {
   if (contextIdPromise) return contextIdPromise;
   contextIdPromise = (async () => {
@@ -1393,6 +1824,7 @@ function initialize() {
     await getCurrentContextId();
     await reconcileTargetLeaseRegistry();
     await connect();
+    await getCloudConnector().start();
   })();
   console.log("[opencli] OpenCLI extension initialized");
 }
@@ -1420,10 +1852,44 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         reconnecting: reconnectTimer !== null,
         contextId,
         extensionVersion,
-        daemonVersion
+        daemonVersion,
+        cloud: getCloudConnector().getStatus()
       });
     })();
     return true;
+  }
+  if (msg?.type === "pairCloud") {
+    void (async () => {
+      try {
+        const contextId = await getCurrentContextId();
+        const config = await pairCloudDevice({
+          cloudUrl: String(msg.cloudUrl ?? ""),
+          pairingCode: String(msg.pairingCode ?? ""),
+          contextId,
+          extensionVersion: chrome.runtime.getManifest().version
+        });
+        await getCloudConnector().configure(config);
+        sendResponse({ ok: true, cloud: getCloudConnector().getStatus() });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    })();
+    return true;
+  }
+  if (msg?.type === "disconnectCloud") {
+    void (async () => {
+      await getCloudConnector().disconnectAndClear();
+      sendResponse({ ok: true, cloud: getCloudConnector().getStatus() });
+    })();
+    return true;
+  }
+  if (msg?.type === "reconnectCloud") {
+    getCloudConnector().reconnectNow();
+    sendResponse({ ok: true, cloud: getCloudConnector().getStatus() });
+    return false;
   }
   return false;
 });

@@ -11,6 +11,7 @@ import type { Command, Result } from './protocol';
 import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL, WS_RECONNECT_BASE_DELAY, WS_RECONNECT_MAX_DELAY } from './protocol';
 import * as executor from './cdp';
 import * as identity from './identity';
+import { CloudConnector, pairCloudDevice } from './cloud-connector';
 
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -19,6 +20,18 @@ const CONTEXT_ID_KEY = 'opencli_context_id_v1';
 let currentContextId = 'default';
 let contextIdPromise: Promise<string> | null = null;
 let connectInFlight: Promise<void> | null = null;
+let cloudConnector: CloudConnector | null = null;
+
+function getCloudConnector(): CloudConnector {
+  if (!cloudConnector) {
+    cloudConnector = new CloudConnector({
+      contextId: getCurrentContextId,
+      extensionVersion: () => chrome.runtime.getManifest().version,
+      runCommand: handleCommand,
+    });
+  }
+  return cloudConnector;
+}
 
 async function getCurrentContextId(): Promise<string> {
   if (contextIdPromise) return contextIdPromise;
@@ -1014,6 +1027,7 @@ function initialize(): void {
     await getCurrentContextId();
     await reconcileTargetLeaseRegistry();
     await connect();
+    await getCloudConnector().start();
   })();
   console.log('[opencli] OpenCLI extension initialized');
 }
@@ -1052,9 +1066,43 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         contextId,
         extensionVersion,
         daemonVersion,
+        cloud: getCloudConnector().getStatus(),
       });
     })();
     return true;
+  }
+  if (msg?.type === 'pairCloud') {
+    void (async () => {
+      try {
+        const contextId = await getCurrentContextId();
+        const config = await pairCloudDevice({
+          cloudUrl: String(msg.cloudUrl ?? ''),
+          pairingCode: String(msg.pairingCode ?? ''),
+          contextId,
+          extensionVersion: chrome.runtime.getManifest().version,
+        });
+        await getCloudConnector().configure(config);
+        sendResponse({ ok: true, cloud: getCloudConnector().getStatus() });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+  if (msg?.type === 'disconnectCloud') {
+    void (async () => {
+      await getCloudConnector().disconnectAndClear();
+      sendResponse({ ok: true, cloud: getCloudConnector().getStatus() });
+    })();
+    return true;
+  }
+  if (msg?.type === 'reconnectCloud') {
+    getCloudConnector().reconnectNow();
+    sendResponse({ ok: true, cloud: getCloudConnector().getStatus() });
+    return false;
   }
   return false;
 });

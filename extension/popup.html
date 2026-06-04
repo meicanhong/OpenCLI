@@ -29,6 +29,7 @@
       border: 1px solid #ececec;
       border-radius: 10px;
       overflow: hidden;
+      margin-bottom: 10px;
     }
     .card .status-row {
       display: flex;
@@ -107,6 +108,69 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
     }
+    .cloud-form {
+      display: grid;
+      gap: 8px;
+      padding: 10px 12px;
+      border-top: 1px solid #ececec;
+      background: #fff;
+    }
+    .field {
+      display: grid;
+      gap: 4px;
+    }
+    .field label {
+      font-size: 11px;
+      color: #6e6e73;
+    }
+    .field input {
+      width: 100%;
+      height: 30px;
+      border: 1px solid #d2d2d7;
+      border-radius: 6px;
+      padding: 0 8px;
+      font: inherit;
+      outline: none;
+    }
+    .field input:focus {
+      border-color: #007aff;
+      box-shadow: 0 0 0 2px #d8eaff;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+    .primary-btn,
+    .secondary-btn {
+      height: 30px;
+      border-radius: 6px;
+      padding: 0 10px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .primary-btn {
+      border: 1px solid #007aff;
+      background: #007aff;
+      color: #fff;
+    }
+    .secondary-btn {
+      border: 1px solid #d2d2d7;
+      background: #fff;
+      color: #1d1d1f;
+    }
+    .primary-btn:disabled,
+    .secondary-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .message {
+      min-height: 16px;
+      font-size: 11px;
+      color: #6e6e73;
+      line-height: 1.4;
+    }
+    .message.error { color: #c11f1f; }
     .footer {
       margin-top: 12px;
       text-align: center;
@@ -137,6 +201,33 @@
     <div class="hint" id="hint" style="display: none;">
       The extension connects automatically when you run any <code>opencli</code> command.
     </div>
+  </div>
+  <div class="card disconnected" id="cloudCard">
+    <div class="status-row">
+      <span class="dot disconnected" id="cloudDot"></span>
+      <span class="status-text" id="cloudStatus">Cloud disabled</span>
+      <span class="daemon-version" id="cloudMeta"></span>
+    </div>
+    <div class="profile-row" id="cloudDeviceRow" style="display: none;">
+      <span class="profile-label">Device</span>
+      <span class="profile-id" id="cloudDevice"></span>
+    </div>
+    <form class="cloud-form" id="cloudForm">
+      <div class="field">
+        <label for="cloudUrl">Cloud URL</label>
+        <input id="cloudUrl" name="cloudUrl" type="url" placeholder="https://your-saas.com" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="pairingCode">Pairing code</label>
+        <input id="pairingCode" name="pairingCode" type="text" placeholder="Paste code" autocomplete="one-time-code">
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary-btn" id="pairBtn">Pair</button>
+        <button type="button" class="secondary-btn" id="reconnectBtn">Reconnect</button>
+        <button type="button" class="secondary-btn" id="disconnectBtn">Disconnect</button>
+      </div>
+      <div class="message" id="cloudMessage"></div>
+    </form>
   </div>
   <div class="footer">
     <a href="https://github.com/jackwener/opencli" target="_blank">Documentation</a>

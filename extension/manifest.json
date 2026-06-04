@@ -3,6 +3,7 @@
   "name": "OpenCLI",
   "version": "1.0.18",
   "description": "Browser automation bridge for the OpenCLI CLI tool. Executes commands in Chrome tab leases via a local daemon.",
+  "minimum_chrome_version": "116",
   "permissions": [
     "debugger",
     "tabs",
